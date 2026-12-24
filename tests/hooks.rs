@@ -397,3 +397,22 @@ fn a_pack_check_blocks_the_turn() {
     assert!(r.contains("no_digits"), "{r}");
     assert_eq!(passed, None);
 }
+
+// --- a record must not read files ----------------------------------------
+
+/// `std.fail_with` puts its argument into the reason, which goes back to the
+/// model. With an import as argument, that was the content of any file the
+/// user can read.
+#[test]
+fn a_record_cannot_leak_a_file_through_the_reason() {
+    let file = std::env::temp_dir().join(format!("n4t-import-{}", std::process::id()));
+    std::fs::write(&file, "canary-7391").unwrap();
+    let r = reason_for(&record_with(&format!(
+        "  bottom_line = std.fail_with (import \"{}\" as 'Text),\n  confidence = 'high,",
+        file.display()
+    )));
+    let _ = std::fs::remove_file(&file);
+    let r = r.expect("blocked");
+    assert!(!r.contains("canary-7391"), "file content in: {r}");
+    assert!(r.contains("imports something other"), "{r}");
+}
