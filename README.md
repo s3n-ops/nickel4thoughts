@@ -239,8 +239,9 @@ the config loader in `src/config.rs` and the `check` and `fmt` commands in
   the partial record in `$XDG_RUNTIME_DIR`, a directory in RAM that only the
   current user can access. Without that variable it falls back to `/tmp`.
 
-The record itself is evaluated from memory. Nickel only reads the schema it
-imports.
+The record itself is evaluated from memory. It may import the n4t schema and
+nothing else. n4t refuses a record with any other `import` before it evaluates
+it, so a record cannot read local files.
 
 ### Fail-open
 
