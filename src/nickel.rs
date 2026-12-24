@@ -15,11 +15,14 @@
 //! data without the detour.
 
 use crate::answer::Answer;
+use crate::hooks::inject::schema_dir;
 use nickel_lang_core::error::{Error as NickelError, IntoDiagnostics, LabelStyle};
 use nickel_lang_core::eval::cache::CacheImpl;
 use nickel_lang_core::identifier::LocIdent;
+use nickel_lang_core::parser::lexer::{Lexer, NormalToken, StringToken, Token};
 use nickel_lang_core::program::{FieldPath, Program, ProgramBuilder};
 use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
@@ -68,16 +71,83 @@ impl EvalError {
 /// Evaluates Nickel source text and deserialises the result into an `Answer`.
 ///
 /// The source is evaluated from memory. The record's `import` of the schema
-/// uses an absolute path, so it resolves without a file of its own.
+/// uses an absolute path, so it resolves without a file of its own. Any other
+/// import is refused before the evaluation starts, see `check_imports`.
 ///
 /// The prose rules do not run here; `Answer::validate` applies them to the
 /// returned record.
 pub fn eval_answer(source: &str) -> Result<Answer, EvalError> {
+    check_imports(source, &schema_dir().join("render.ncl"))?;
     let json = eval_json(source, SOURCE_NAME)?;
     serde_json::from_value(json).map_err(|e| EvalError::Contract {
         message: e.to_string(),
         notes: Vec::new(),
     })
+}
+
+/// Refuses a record that imports anything but the schema file `allowed`.
+///
+/// The model writes the record, and text it has read can influence what it
+/// writes. Nickel's `import` reads any file the user can read, outside the
+/// permission rules of Claude Code, and the record could show the content on
+/// screen or send it back to the model in an error message.
+///
+/// The check reads the tokens, not the syntax tree: the traversal in
+/// `nickel-lang-parser` 0.4 skips the annotations of `include` entries, so an
+/// import there would go unnoticed. The lexer is the one the parser uses. It
+/// reports every `import` keyword, and never the word inside a string or a
+/// comment.
+fn check_imports(source: &str, allowed: &Path) -> Result<(), EvalError> {
+    let mut tokens = Lexer::new(source);
+    while let Some(token) = tokens.next() {
+        // A lexical error is a parse error too. The evaluation reports it with
+        // its position, and it fails before it resolves any import.
+        let Ok((_, token, _)) = token else {
+            return Ok(());
+        };
+        if token != Token::Normal(NormalToken::Import) {
+            continue;
+        }
+        let is_schema = import_path(&mut tokens).is_some_and(|path| same_file(&path, allowed));
+        if !is_schema {
+            return Err(EvalError::Contract {
+                message: "the record imports something other than the n4t schema".to_string(),
+                notes: vec![
+                    "keep only the `import` line from the format rule and write all content \
+                     into the fields"
+                        .to_string(),
+                ],
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Reads the path after an `import` keyword.
+///
+/// `None` for a package import and for a path with escapes, which the schema
+/// path never needs.
+fn import_path(tokens: &mut Lexer) -> Option<String> {
+    let mut next = || tokens.next()?.ok().map(|(_, token, _)| token);
+    if next()? != Token::Normal(NormalToken::DoubleQuote) {
+        return None;
+    }
+    let mut path = String::new();
+    loop {
+        match next()? {
+            Token::Str(StringToken::Literal(part)) => path.push_str(&part),
+            Token::Normal(NormalToken::DoubleQuote) => return Some(path),
+            _ => return None,
+        }
+    }
+}
+
+/// Whether both paths lead to the same existing file, symlinks resolved.
+fn same_file(path: &str, allowed: &Path) -> bool {
+    match (std::fs::canonicalize(path), std::fs::canonicalize(allowed)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// How long one evaluation may run. Nickel is Turing-complete, so a language
@@ -299,6 +369,59 @@ mod tests {
         let text = "Zitat: \"%{std.fail_with \\\"x\\\"}\" und m%\"…\"% \\ ende\nzeile ü 日本";
         let json = eval_json(&string_literal(text), "<test>").unwrap();
         assert_eq!(json, serde_json::Value::String(text.to_string()));
+    }
+
+    fn schema() -> std::path::PathBuf {
+        schema_dir().join("render.ncl")
+    }
+
+    fn refused(source: &str) -> bool {
+        check_imports(source, &schema()).is_err()
+    }
+
+    #[test]
+    fn the_schema_import_is_allowed() {
+        let source = format!("(import \"{}\").render", schema().display());
+        assert!(!refused(&source));
+    }
+
+    #[test]
+    fn a_foreign_import_is_refused_wherever_it_stands() {
+        for source in [
+            "import \"/etc/hostname\" as 'Text",
+            "import \"/etc/hostname\"",
+            "import # note\n \"/etc/hostname\" as 'Text",
+            "import \"\\x2fetc/hostname\" as 'Text",
+            "import package",
+            "{ a = \"text %{import \"/etc/hostname\" as 'Text}\" }",
+            "{ a = m%\"text %{import \"/etc/hostname\" as 'Text}\"% }",
+            "{ a | (import \"/etc/hostname\") = 1 }",
+            "let x = 1 in { include x | (import \"/etc/hostname\") }",
+            "match { { a ? import \"/etc/hostname\" } => a }",
+        ] {
+            assert!(refused(source), "accepted: {source}");
+        }
+    }
+
+    #[test]
+    fn a_foreign_import_after_the_schema_is_refused() {
+        let source = format!(
+            "let s = import \"{}\" in import \"/etc/hostname\" as 'Text",
+            schema().display()
+        );
+        assert!(refused(&source));
+    }
+
+    #[test]
+    fn the_word_import_in_text_is_no_import() {
+        for source in [
+            "{ a = \"we import \\\"/etc/hostname\\\" here\" }",
+            "{ a = m%\"import \"/etc/hostname\" as 'Text\"% }",
+            "# import \"/etc/hostname\"\n{ a = 1 }",
+            "{ important = 1 }",
+        ] {
+            assert!(!refused(source), "refused: {source}");
+        }
     }
 
     // The evaluation thread used to have the default 2 MiB stack, and a
