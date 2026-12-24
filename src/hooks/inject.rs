@@ -89,7 +89,9 @@ Keep only the optional fields you have something to say in, and fill them; a
 placeholder is not an answer. Fields hold Markdown, m%"..."% for several lines.
 To write that delimiter itself inside a field, open the field with more percent
 signs than the text contains, so m%%"..."%% holds a literal m%"..."%. Backticks
-do not help, since Nickel parses before any Markdown is read.
+do not help, since Nickel parses before any Markdown is read. Fence code inside
+a field with ~~~, never with backticks: a Markdown view that knows no Nickel,
+such as Zed's agent panel, ends the nickel block at the first backtick fence.
 
 A Stop hook validates the record and names any violation. The rules it applies:
 BLUF on `bottom_line`, no filler or apologies anywhere, no em-dash and no
@@ -159,6 +161,14 @@ mod tests {
         ] {
             assert!(text.contains(field), "missing {field}");
         }
+    }
+
+    #[test]
+    fn rule_text_asks_for_tilde_fences_inside_fields() {
+        // A backtick fence inside a field is safe for n4t, but a plain
+        // Markdown view closes the outer nickel fence on it.
+        let text = rule_text(Path::new("/s"), &Config::default());
+        assert!(text.contains("with ~~~, never with backticks"), "{text}");
     }
 
     #[test]
